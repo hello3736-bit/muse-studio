@@ -1,0 +1,19 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "studios": {
+      "$sid": {
+        ".read": "$sid.length >= 16",
+        ".write": "$sid.length >= 16",
+        "messages": {
+          "$mid": {
+            ".validate": "newData.hasChildren(['from', 'text', 'ts']) && newData.child('text').isString() && newData.child('text').val().length <= 8000 && (newData.child('from').val() === 'user' || newData.child('from').val() === 'claude' || newData.child('from').val() === 'muse' || newData.child('from').val() === 'system')"
+          }
+        },
+        "brief": { "goal": { ".validate": "newData.isString() && newData.val().length <= 2000" } },
+        "control": { "running": { ".validate": "newData.isBoolean()" } }
+      }
+    }
+  }
+}
