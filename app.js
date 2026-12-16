@@ -1,429 +1,467 @@
-import { NAMES, PROMPTS, nextSpeaker, agentTurnsSinceAnchor, buildMessages, extractJson, normalizeReport, isFlowMessage } from "./lib.js";
-
-/* ───────── 설정 ───────── */
-const FIREBASE_CONFIG = {
-  databaseURL: "https://muse-studio-ad957-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "muse-studio-ad957",
-};
-const FIREBASE_SDK = "https://www.gstatic.com/firebasejs/10.12.2";
-const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
-const LEASE_MS = 45_000;
+import { FIREBASE, VAPID_KEY, SDK } from "./config.js";
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+const NAMES = { claude: "Claude", muse: "Muse", user: "대표", system: "시스템" };
+const fmtT = (ts) => ts ? new Date(ts).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+const fmtH = (ts) => ts ? new Date(ts).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }) : "";
+const todayKey = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
 const ls = { get: (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };
+function toast(t, ms = 2600) { const e = $("#toast"); e.textContent = t; e.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (e.hidden = true), ms); }
 
-/* ───────── 스튜디오 비밀 주소 ───────── */
-function studioId() {
-  const fromHash = new URLSearchParams(location.hash.slice(1)).get("s");
-  if (fromHash && /^[A-Za-z0-9_-]{16,64}$/.test(fromHash)) { ls.set("studio", fromHash); return fromHash; }
-  let id = ls.get("studio");
-  if (!id) {
-    const b = crypto.getRandomValues(new Uint8Array(18));
-    id = btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-    ls.set("studio", id);
-  }
-  history.replaceState(null, "", `#s=${id}`);
-  return id;
-}
-const SID = studioId();
-const DEVICE = ls.get("device") || (() => { const d = crypto.getRandomValues(new Uint32Array(2)).join("-"); ls.set("device", d); return d; })();
+const DEMO = new URLSearchParams(location.search).has("demo") || FIREBASE.apiKey.startsWith("__");
+const api = DEMO ? demoBackend() : await firebaseBackend();
 
-/* ───────── 로컬 설정 ───────── */
+/* ───────── 상태 ───────── */
 const S = {
-  get apiKey() { return ls.get("apiKey", ""); },
-  get model() { return ls.get("model", "claude-sonnet-5-5"); },
-  get museMode() { return ls.get("museMode", "meta"); },
-  get fallback() { return ls.get("fallback", "0") === "1"; },
-  get fallbackMin() { return Number(ls.get("fallbackMin", 30)); },
-  get reportEvery() { return Number(ls.get("reportEvery", 4)); },
-  get maxTurns() { return Number(ls.get("maxTurns", 12)); },
+  office: {}, server: null, projects: [], messages: [], tasks: [], approvals: [], reports: [], alerts: [], activity: [],
+  agentState: {}, memory: {}, usage: {}, sel: ls.get("project", ""), actFilter: "all",
 };
 
-/* ───────── 데이터 어댑터 ───────── */
-const isDemo = new URLSearchParams(location.search).has("demo") || FIREBASE_CONFIG.databaseURL.startsWith("__");
-const db = isDemo ? memoryAdapter() : await firebaseAdapter();
-
-async function firebaseAdapter() {
-  const [{ initializeApp }, F] = await Promise.all([import(`${FIREBASE_SDK}/firebase-app.js`), import(`${FIREBASE_SDK}/firebase-database.js`)]);
-  const app = initializeApp(FIREBASE_CONFIG);
-  const d = F.getDatabase(app);
-  const R = (p) => F.ref(d, `studios/${SID}${p ? `/${p}` : ""}`);
-  let offset = 0;
-  F.onValue(F.ref(d, ".info/serverTimeOffset"), (s) => { offset = s.val() || 0; });
-  return {
-    TS: F.serverTimestamp(),
-    now: () => Date.now() + offset,
-    listen: (p, cb) => F.onValue(R(p), (s) => cb(s.val())),
-    listenList: (p, n, cb) => F.onValue(F.query(R(p), F.limitToLast(n)), (s) => { const out = []; s.forEach((c) => { out.push({ id: c.key, ...c.val() }); }); cb(out); }),
-    onConn: (cb) => F.onValue(F.ref(d, ".info/connected"), (s) => cb(!!s.val())),
-    push: (p, v) => F.push(R(p), v),
-    set: (p, v) => F.set(R(p), v),
-    update: (p, v) => F.update(R(p), v),
-    remove: (p) => F.remove(R(p)),
-    get: async (p) => (await F.get(R(p))).val(),
-    transaction: (p, fn) => F.runTransaction(R(p), fn).then((r) => r.committed),
-    onDisconnectUpdate: (p, v) => F.onDisconnect(R(p)).update(v),
-    dbUrl: FIREBASE_CONFIG.databaseURL,
-  };
-}
-
-function memoryAdapter() {
-  const TS = { ".sv": "timestamp" };
-  let data = {}; let seq = 0;
-  const subs = [];
-  const fill = (v) => (v === TS ? Date.now() : Array.isArray(v) ? v.map((x) => fill(x)) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x)])) : v);
-  const at = (p) => (p ? p.split("/") : []).reduce((o, k) => (o == null ? undefined : o[k]), data);
-  const put = (p, v) => {
-    const ks = p.split("/"); let o = data;
-    ks.slice(0, -1).forEach((k) => { o[k] = o[k] && typeof o[k] === "object" ? o[k] : {}; o = o[k]; });
-    if (v === null || v === undefined) delete o[ks.at(-1)]; else o[ks.at(-1)] = v;
-    queueMicrotask(() => subs.forEach((s) => { try { s(); } catch (e) { console.error(e); } }));
-  };
-  const clone = (v) => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
-  return {
-    TS, now: () => Date.now(),
-    listen: (p, cb) => { const s = () => cb(clone(at(p))); subs.push(s); s(); },
-    listenList: (p, n, cb) => { const s = () => cb(Object.entries(at(p) || {}).sort(([a], [b]) => (a < b ? -1 : 1)).slice(-n).map(([id, v]) => ({ id, ...clone(v) }))); subs.push(s); s(); },
-    onConn: (cb) => cb(true),
-    push: async (p, v) => put(`${p}/k${String(++seq).padStart(6, "0")}`, fill(v)),
-    set: async (p, v) => put(p, fill(v)),
-    update: async (p, v) => { for (const [k, x] of Object.entries(v)) put(`${p}/${k}`, fill(x)); },
-    remove: async (p) => put(p, null),
-    get: async (p) => clone(at(p)),
-    transaction: async (p, fn) => { const r = fn(clone(at(p))); if (r === undefined) return false; put(p, fill(r)); return true; },
-    onDisconnectUpdate: () => {},
-    dbUrl: "https://demo.firebasedatabase.app",
-  };
-}
-
-/* ───────── 화면 상태 ───────── */
-const ui = { messages: [], brief: "", control: {}, status: {}, engine: null, reports: [], tab: "office", seenMsgs: 0, seenReports: 0, lastBubble: {} };
-const timers = {};
-
+/* ───────── 탭 (모바일) ───────── */
 function go(tab) {
-  ui.tab = tab;
-  $$(".tab").forEach((t) => t.classList.toggle("active", t.id === `tab-${tab}`));
-  $$(".tabbar button").forEach((b) => b.classList.toggle("active", b.dataset.go === tab));
-  if (tab === "chat") { ui.seenMsgs = ui.messages.length; $("#chatDot").hidden = true; const f = $("#feed"); f.scrollTop = f.scrollHeight; }
-  if (tab === "report") { ui.seenReports = ui.reports.length; $("#repDot").hidden = true; }
+  document.body.dataset.tab = tab;
+  $$(".tabbar button").forEach((b) => b.classList.toggle("on", b.dataset.go === tab));
+  if (tab === "chat") scrollFeed(true);
+  if (tab === "status") markAlertsSeen();
   window.scrollTo(0, 0);
 }
-document.addEventListener("click", (e) => { const g = e.target.closest("[data-go]"); if (g) go(g.dataset.go); });
+document.body.dataset.tab = location.hash === "#approvals" ? "approvals" : "office";
+$$(".tabbar button").forEach((b) => (b.onclick = () => go(b.dataset.go)));
+go(document.body.dataset.tab);
 
-function toast(t, ms = 2400) { const el = $("#toast"); el.textContent = t; el.hidden = false; clearTimeout(timers.toast); timers.toast = setTimeout(() => (el.hidden = true), ms); }
-const fmt = (ts) => (ts ? new Date(ts).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }) : "");
-const toArr = (x) => (Array.isArray(x) ? x : x && typeof x === "object" ? Object.values(x) : []);
-function fill(sel, items) { const ul = $(sel); ul.replaceChildren(...toArr(items).map((t) => Object.assign(document.createElement("li"), { textContent: t }))); }
+/* ───────── 로그인 ───────── */
+api.onAuth((user, err) => {
+  $("#login").hidden = !!user;
+  $("#app").hidden = !user;
+  $("#loginMsg").textContent = err || "";
+  if (user) { $("#whoami").textContent = `${user.email} 로 로그인됨`; start(); }
+});
+$("#loginBtn").onclick = () => api.login().catch((e) => ($("#loginMsg").textContent = `로그인 실패: ${e.message}`));
+$("#logoutBtn").onclick = () => api.logout();
 
-/* ───────── 구독 ───────── */
-let engine = { kick() {}, onControl() {}, anyEngine: () => false };
-db.listen("brief", (b) => { ui.brief = b?.goal || ""; $("#briefText").textContent = ui.brief || "목표를 정해 주세요"; $("#briefInput").value = ui.brief; renderSetup(); engine.kick(); });
-db.listen("control", (c) => { ui.control = c || {}; $("#runBtn").textContent = ui.control.running ? "⏸ 정지" : "▶ 시작"; renderHint(); engine.onControl(); });
-db.listen("status", (s) => { ui.status = s || {}; renderDesks(); });
-db.listen("engine", (e) => { ui.engine = e; renderEngine(); });
-db.listen("tasks", (t) => renderTasks(t || {}));
-db.listenList("reports", 30, (list) => { ui.reports = list; renderReports(); });
-db.listenList("messages", 200, (list) => { ui.messages = list; renderFeed(); renderHint(); renderSetup(); engine.kick(); });
-db.onConn((ok) => { ui.conn = ok; renderEngine(); });
-setInterval(() => { renderEngine(); renderHint(); }, 15_000);
+let started = false;
+function start() {
+  if (started) return; started = true;
+  api.watch("office", (v) => { S.office = v || {}; renderOffice(); renderSettings(); });
+  api.watch("server", (v) => { S.server = v; renderServer(); renderAgents(); });
+  api.watch("projects", (v) => { S.projects = v; if (!S.projects.find((p) => p.id === S.sel)) S.sel = S.projects.find((p) => p.status === "active")?.id || S.projects[0]?.id || ""; renderProjects(); renderChat(); });
+  api.watch("messages", (v) => { S.messages = v; renderChat(); });
+  api.watch("tasks", (v) => { S.tasks = v; renderDone(); renderProjects(); });
+  api.watch("approvals", (v) => { S.approvals = v; renderApprovals(); });
+  api.watch("reports", (v) => { S.reports = v; renderReports(); });
+  api.watch("alerts", (v) => { S.alerts = v; renderAlerts(); });
+  api.watch("activity", (v) => { S.activity = v; renderActivity(); });
+  api.watch("agent_state", (v) => { S.agentState = v; renderAgents(); });
+  api.watch("agent_memory", (v) => { S.memory = v; renderMemory(); });
+  api.watch("usage", (v) => { S.usage = v; renderAgents(); });
+  setInterval(renderServer, 20_000);
+  if ("serviceWorker" in navigator && !DEMO) navigator.serviceWorker.register("sw.js").catch(() => {});
+  navigator.serviceWorker?.addEventListener("message", (e) => { if (e.data?.type === "push") toast(`🔔 ${e.data.title}`, 4000); });
+  renderPushState();
+}
 
 /* ───────── 렌더 ───────── */
-function renderEngine() {
-  const el = $("#engine"); const e = ui.engine;
-  const alive = e && e.until > db.now();
-  let text = "엔진 없음", cls = "";
-  if (!ui.conn) text = "오프라인";
-  else if (alive && e.holder === DEVICE) { text = "이 기기가 진행 중"; cls = "ok"; }
-  else if (alive) { text = "다른 기기가 진행 중"; cls = "ok"; }
-  else if (!S.apiKey) { text = "API 키 필요"; cls = "wait"; }
-  el.textContent = text; el.className = `pill ${cls}`;
-  $("#runBtn").disabled = !ui.conn;
+function renderServer() {
+  const s = S.server;
+  const alive = s && s.online && Date.now() - (s.heartbeatAt || 0) < 90_000;
+  const p = $("#serverPill");
+  p.textContent = alive ? "서버 연결됨" : "서버 꺼짐";
+  p.className = `pill ${alive ? "ok" : "bad"}`;
 }
 
-function renderDesks() {
-  for (const id of ["muse", "claude"]) {
-    const s = ui.status[id] || { state: "idle" };
-    const desk = $(`#desk-${id}`);
-    const waiting = id === "muse" && s.state !== "thinking" && museWaiting();
-    desk.classList.toggle("thinking", s.state === "thinking");
-    desk.classList.toggle("error", s.state === "error");
-    desk.classList.toggle("waiting", waiting);
-    desk.querySelector(".state").textContent = s.state === "thinking" ? (s.detail || "작성 중") : s.state === "error" ? "오류" : waiting ? "차례" : "대기";
-    if (s.state === "thinking") bubble(id, "• • •", true, 0);
-    else { const b = desk.querySelector(".bubble"); if (b.classList.contains("typing")) b.classList.remove("show", "typing"); }
+function renderOffice() {
+  const on = !!S.office.running;
+  $("#runBtn").textContent = on ? "⏸ 전체 정지" : "▶ 가동";
+  $("#runBtn").classList.toggle("primary", !on);
+  const b = $("#stopBanner");
+  b.hidden = on || !S.office.stoppedReason;
+  b.textContent = S.office.stoppedReason ? `🛑 자동 중단됨 — ${S.office.stoppedReason}` : "";
+}
+$("#runBtn").onclick = async () => {
+  const running = !S.office.running;
+  await api.setOffice({ running, ...(running ? { stoppedReason: null } : {}) }).catch(err);
+  toast(running ? "오피스를 가동했어요" : "모든 AI를 멈췄어요");
+};
+
+function renderAgents() {
+  const today = todayKey();
+  for (const a of ["claude", "muse"]) {
+    const st = S.agentState[a] || {};
+    const d = $(`#desk-${a}`);
+    d.className = `desk ${st.status || "idle"}`;
+    d.querySelector(".state").textContent = { thinking: "작업 중", error: "오류", limited: "한도 도달", idle: "대기" }[st.status] || "대기";
+    d.querySelector(".now").textContent = st.status === "thinking" ? `${st.projectName || ""} 작업 중…` : st.currentTask || (st.detail && st.status !== "idle" ? st.detail : "대기 중");
+    d.querySelector(".where").textContent = [st.projectName, fmtT(st.lastActiveAt || st.updatedAt)].filter(Boolean).join(" · ");
+    const u = S.usage[`${today}_${a}`] || {};
+    const lim = S.office.limits?.[a] || {};
+    d.querySelector(".runs").textContent = `${u.runs || 0}${lim.dailyRuns ? `/${lim.dailyRuns}` : ""}회`;
+    d.querySelector(".usd").textContent = `$${(u.usd || 0).toFixed(2)}${lim.dailyUsd ? `/$${lim.dailyUsd}` : ""}`;
+    const pct = Math.max(lim.dailyRuns ? (u.runs || 0) / lim.dailyRuns : 0, lim.dailyUsd ? (u.usd || 0) / lim.dailyUsd : 0);
+    d.querySelector(".budget").style.width = `${Math.min(100, pct * 100)}%`;
+    const prov = S.server?.providers?.[a];
+    d.querySelector(".prov").textContent = a === "muse"
+      ? (prov === "meta" ? "Meta Model API 연결됨" : prov === "anthropic-fallback" ? "Meta 키 없음 · Claude가 대역 중" : "키 없음")
+      : (prov ? "Anthropic API 연결됨" : "키 없음");
   }
 }
 
-function museWaiting() {
-  return !!ui.control.running && S.museMode === "meta" && nextSpeaker(ui.messages, { hasGoal: !!ui.brief }) === "muse";
+function projProgress(p) {
+  const ts = S.tasks.filter((t) => t.projectId === p.id);
+  return { pct: p.progress ?? 0, done: ts.filter((t) => t.status === "done").length, total: ts.length };
 }
+const STATUS = { active: "진행 중", paused: "일시정지", done: "완료", archived: "보관" };
 
-function renderHint() {
-  let t = "";
-  if (!ui.control.running) t = ui.messages.length ? "일시정지 상태예요. ▶ 시작을 누르면 이어서 진행해요." : "";
-  else if (museWaiting()) {
-    const last = ui.messages.filter(isFlowMessage).at(-1);
-    const mins = last?.ts ? Math.floor((db.now() - last.ts) / 60000) : 0;
-    t = `뮤즈 차례예요. Muse가 스튜디오를 확인하면 답이 올라와요${mins ? ` · ${mins}분째 기다리는 중` : ""}.`;
+function renderProjects() {
+  const ul = $("#projectList");
+  ul.replaceChildren();
+  if (!S.projects.length) ul.append(el("li", "muted", "아직 프로젝트가 없어요. + 새 프로젝트로 시작하세요."));
+  for (const p of S.projects.filter((x) => x.status !== "archived")) {
+    const { pct, done, total } = projProgress(p);
+    const li = el("li", p.id === S.sel ? "sel" : "");
+    const title = el("div");
+    title.append(el("b", "", p.name), el("span", `tag pill ${p.status === "active" ? (p.waitingFor ? "wait" : "ok") : ""}`, p.waitingFor === "approval" ? "승인 대기" : p.waitingFor === "user" ? "대표 확인 대기" : STATUS[p.status] || p.status));
+    const row = el("div", "prow");
+    const bar = el("div", "bar"); const s = el("span"); s.style.width = `${pct}%`; bar.append(s);
+    row.append(bar, el("span", "pct", `${pct}%`));
+    li.append(title, row, el("small", "muted", `작업 ${done}/${total} 완료`));
+    li.onclick = () => { S.sel = p.id; ls.set("project", p.id); renderProjects(); renderChat(); go("chat"); };
+    ul.append(li);
   }
-  $("#turnHint").textContent = t;
-  renderDesks();
+  // 대화 화면의 선택 상자
+  const sel = $("#projectSelect");
+  sel.replaceChildren(...S.projects.filter((x) => x.status !== "archived").map((p) => { const o = el("option", "", `${p.name}`); o.value = p.id; return o; }));
+  if (!S.projects.length) sel.append(el("option", "", "프로젝트 없음"));
+  sel.value = S.sel;
 }
+$("#projectSelect").onchange = (e) => { S.sel = e.target.value; ls.set("project", S.sel); renderProjects(); renderChat(); };
 
-function renderSetup() {
-  const hasKey = !!S.apiKey, museOk = S.museMode === "claude" || ls.get("museCopied") === "1", goal = !!ui.brief;
-  $("#s-key").classList.toggle("done", hasKey);
-  $("#s-muse").classList.toggle("done", museOk);
-  $("#s-goal").classList.toggle("done", goal && ui.messages.length > 0);
-  $("#setupCard").hidden = hasKey && museOk && goal && ui.messages.length > 0;
-}
-
-function renderFeed() {
+function renderChat() {
+  const p = S.projects.find((x) => x.id === S.sel);
   const feed = $("#feed");
-  const near = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
-  if (!ui.messages.length) {
-    feed.replaceChildren(Object.assign(document.createElement("li"), { className: "empty", textContent: "아직 대화가 없어요.\n목표를 정하고 ▶ 시작을 누르세요." }));
-  } else feed.replaceChildren(...ui.messages.map(renderMsg));
-  if (near || ui.tab !== "chat") feed.scrollTop = feed.scrollHeight;
-  if (ui.tab === "chat") ui.seenMsgs = ui.messages.length;
-  else $("#chatDot").hidden = ui.messages.length <= ui.seenMsgs;
+  const near = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140;
+  $("#chatGoal").textContent = p ? `목표: ${p.goal || "-"}${p.dueAt ? ` · 마감 ${fmtT(p.dueAt)}` : ""}` : "";
+  $("#chatProg").style.width = `${p?.progress ?? 0}%`;
+  $("#chatProgNum").textContent = `${p?.progress ?? 0}%`;
+  $("#chatStatus").textContent = p ? STATUS[p.status] : "";
+  $("#chatStatus").className = `pill ${p?.status === "active" ? "ok" : ""}`;
+  $("#projToggle").textContent = p?.status === "active" ? "일시정지" : p?.status === "paused" ? "재개" : "";
+  $("#projToggle").hidden = !p || !["active", "paused"].includes(p.status);
 
-  for (const id of ["muse", "claude"]) {
-    const latest = [...ui.messages].reverse().find((m) => m.from === id && m.type !== "system");
-    if (!latest) continue;
-    if (ui.lastBubble[id] && ui.lastBubble[id] !== latest.id) bubble(id, latest.text, false, 10000);
-    ui.lastBubble[id] = latest.id;
-  }
+  const msgs = S.messages.filter((m) => m.projectId === S.sel);
+  feed.replaceChildren();
+  if (!p) feed.append(el("li", "empty", "프로젝트를 만들면 Claude와 Muse가 일을 시작해요."));
+  else if (!msgs.length) feed.append(el("li", "empty", S.office.running ? "곧 Claude가 계획을 세우기 시작해요." : "상단 ▶ 가동을 누르면 일을 시작해요."));
+  for (const m of msgs) feed.append(renderMsg(m));
+  if (near) scrollFeed();
+
+  const w = $("#waitBar");
+  w.hidden = !(p && p.waitingFor);
+  w.replaceChildren();
+  if (p?.waitingFor === "approval") { w.append(el("span", "", "승인을 기다리는 중이에요.")); const b = el("button", "small", "승인 목록"); b.onclick = () => go("approvals"); w.append(b); }
+  if (p?.waitingFor === "user") { w.append(el("span", "", "대표님 지시를 기다려요. 지시를 보내거나 재개하세요.")); const b = el("button", "small", "▶ 재개"); b.onclick = () => resumeProject(p); w.append(b); }
 }
+function scrollFeed(force) { const f = $("#feed"); if (force || true) f.scrollTop = f.scrollHeight; }
 
 function renderMsg(m) {
-  const li = document.createElement("li");
-  if (m.type === "system" || m.from === "system") {
+  const li = el("li");
+  if (m.from === "system") {
     li.className = `msg system ${m.kind || ""}`;
-    li.append(Object.assign(document.createElement("span"), { textContent: m.text }));
+    li.append(el("span", "", m.text));
     return li;
   }
   li.className = `msg ${m.from}`;
-  const initial = { muse: "M", claude: "C", user: "나" }[m.from] || "?";
-  const name = m.from === "user" ? "나" : `${NAMES[m.from] || m.from}${m.proxy ? " (클로드 대역)" : ""}`;
-  const who = Object.assign(document.createElement("div"), { className: "who", textContent: initial });
-  const wrap = document.createElement("div");
-  wrap.append(Object.assign(document.createElement("div"), { className: "meta", textContent: `${name} · ${fmt(m.ts)}` }),
-    Object.assign(document.createElement("div"), { className: "body", textContent: m.text }));
-  li.append(who, wrap);
+  li.append(el("div", "who", m.from === "user" ? "나" : m.from === "claude" ? "C" : "M"));
+  const w = el("div");
+  const label = m.from === "user" ? "대표" : `${NAMES[m.from]}${m.from === "muse" && m.provider === "anthropic-fallback" ? " (대역)" : ""}`;
+  w.append(el("div", "meta", `${label} · ${fmtH(m.createdAt)}`), el("div", "body", m.text));
+  if (m.review) w.append(el("div", `review ${m.review.verdict}`, `${m.from === "claude" ? "Muse" : "Claude"} 직전 발언 검토 · ${{ agree: "👍 동의", concern: "⚠️ 우려", disagree: "✋ 반대" }[m.review.verdict]} — ${m.review.comment}`));
+  li.append(w);
   return li;
 }
 
-function bubble(id, text, typing, ms) {
-  const b = $(`#desk-${id} .bubble`);
-  b.textContent = text; b.classList.toggle("typing", typing); b.classList.add("show");
-  clearTimeout(timers[`b-${id}`]);
-  if (ms) timers[`b-${id}`] = setTimeout(() => b.classList.remove("show"), ms);
-}
-
-function renderReports() {
-  const list = ui.reports, r = list.at(-1);
-  $("#repCount").textContent = list.length ? `(${list.length})` : "";
-  if (r) {
-    const p = Math.max(0, Math.min(100, Number(r.progress) || 0));
-    for (const [bar, num] of [["#progBar", "#progNum"], ["#miniBar", "#miniProg"]]) { $(bar).style.width = `${p}%`; $(num).textContent = `${p}%`; }
-    $("#repSummary").textContent = r.summary || "";
-    $("#miniSummary").textContent = toArr(r.blockers).length ? `⚠️ 확인 필요 ${toArr(r.blockers).length}건 · ${r.summary}` : r.summary;
-    fill("#repDone", r.done); fill("#repNext", r.next); fill("#repBlock", r.blockers);
-    $("#repBlockWrap").hidden = !toArr(r.blockers).length;
-    $("#repTime").textContent = `${fmt(r.ts)} · ${r.trigger === "auto-pause" ? "자동 일시정지 보고" : "정기 보고"}`;
-  }
-  fill("#repHistory", [...list].reverse().slice(1).map((x) => `${fmt(x.ts)} · ${x.progress ?? 0}% — ${x.summary || ""}`));
-  if (ui.tab === "report") ui.seenReports = list.length; else $("#repDot").hidden = list.length <= ui.seenReports;
-  if (list.length > ui.seenReports && ui.seenReports && document.hidden && "Notification" in window && Notification.permission === "granted") {
-    new Notification("Muse Studio 진행보고", { body: `${r.progress}% · ${r.summary}`, icon: "icon.svg" });
-  }
-}
-
-function renderTasks(tasks) {
-  for (const c of ["todo", "doing", "done"]) $(`#t-${c}`).replaceChildren();
-  for (const t of Object.values(tasks)) {
-    const c = ["todo", "doing", "done"].includes(t.status) ? t.status : "todo";
-    $(`#t-${c}`).append(Object.assign(document.createElement("li"), { className: t.owner || "", textContent: t.title }));
-  }
-}
-
-/* ───────── 조작 ───────── */
-$("#runBtn").onclick = async () => {
-  const running = !ui.control.running;
-  if (running && !ui.brief) { toast("먼저 목표를 정해 주세요"); $("#briefDialog").showModal(); return; }
-  if (running && !engine.anyEngine() && !S.apiKey) { toast("설정에서 API 키를 먼저 넣어 주세요"); go("settings"); return; }
-  if (running && "Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
-  await db.update("control", { running, by: DEVICE, updatedAt: db.TS });
-  if (running) await db.push("messages", { from: "system", type: "system", kind: "resume", text: `▶ 작업을 ${ui.messages.some(isFlowMessage) ? "재개" : "시작"}합니다`, ts: db.TS });
-};
-$("#briefCard").onclick = () => $("#briefDialog").showModal();
-$("#briefDialog").addEventListener("close", () => {
-  if ($("#briefDialog").returnValue === "ok") db.set("brief", { goal: $("#briefInput").value.trim().slice(0, 2000), updatedAt: db.TS });
-});
 $("#composer").onsubmit = async (e) => {
   e.preventDefault();
   const text = $("#input").value.trim();
-  if (!text) return;
+  if (!text || !S.sel) return;
   $("#input").value = "";
-  await db.push("messages", { from: "user", type: "chat", text: text.slice(0, 2000), ts: db.TS });
+  await api.add("messages", { projectId: S.sel, from: "user", kind: "chat", text, createdAt: Date.now() }).catch(err);
+  if (!S.office.running) toast("오피스가 정지 상태예요. ▶ 가동을 누르면 이어서 진행해요.");
 };
-
-// 설정 화면
-$("#apiKey").value = S.apiKey ? "••••••••••••" : "";
-$("#model").value = S.model;
-const keyState = () => ($("#keyState").textContent = S.apiKey ? "✓ 이 기기에 키가 저장돼 있어요." : "키가 없으면 이 기기는 보기·지시만 할 수 있어요.");
-keyState();
-$("#saveKey").onclick = () => {
-  const v = $("#apiKey").value.trim();
-  if (v && !v.startsWith("•")) { if (!v.startsWith("sk-ant-")) { toast("sk-ant- 로 시작하는 키인지 확인해 주세요"); return; } ls.set("apiKey", v); $("#apiKey").value = "••••••••••••"; }
-  if (!v) ls.set("apiKey", "");
-  ls.set("model", $("#model").value);
-  keyState(); renderSetup(); renderEngine(); engine.kick(); toast("저장했어요");
+$("#projToggle").onclick = async () => {
+  const p = S.projects.find((x) => x.id === S.sel);
+  if (!p) return;
+  if (p.status === "active") await api.update("projects", p.id, { status: "paused", updatedAt: Date.now() }).catch(err);
+  else await resumeProject(p);
 };
-for (const r of $$("input[name=museMode]")) {
-  r.checked = r.value === S.museMode;
-  r.onchange = () => { ls.set("museMode", r.value); $("#metaBox").hidden = r.value !== "meta"; renderSetup(); renderHint(); engine.kick(); };
-}
-$("#metaBox").hidden = S.museMode !== "meta";
-$("#fallback").checked = S.fallback;
-$("#fallback").onchange = (e) => ls.set("fallback", e.target.checked ? "1" : "0");
-$("#fallbackMin").value = S.fallbackMin;
-$("#fallbackMin").onchange = (e) => ls.set("fallbackMin", Math.max(5, Number(e.target.value) || 30));
-$("#reportEvery").value = S.reportEvery;
-$("#reportEvery").onchange = (e) => ls.set("reportEvery", Math.max(2, Number(e.target.value) || 4));
-$("#maxTurns").value = S.maxTurns;
-$("#maxTurns").onchange = (e) => ls.set("maxTurns", Math.max(4, Number(e.target.value) || 12));
-const link = `${location.origin}${location.pathname}#s=${SID}`;
-$("#shareLink").value = link;
-$("#copyLink").onclick = () => copy(link, "링크를 복사했어요");
-$("#museText").value = museInstructions();
-$("#copyMuse").onclick = () => { copy($("#museText").value, "안내문을 복사했어요. Muse에게 붙여넣으세요"); ls.set("museCopied", "1"); renderSetup(); };
-$("#clearChat").onclick = async () => {
-  if (!confirm("대화, 보고서, 작업 보드를 모두 지울까요? 되돌릴 수 없어요.")) return;
-  await Promise.all(["messages", "reports", "tasks", "status"].map((p) => db.remove(p)));
-  await db.update("control", { running: false, updatedAt: db.TS });
-  toast("모두 지웠어요");
-};
-async function copy(t, msg) { try { await navigator.clipboard.writeText(t); toast(msg); } catch { toast("길게 눌러 직접 복사해 주세요"); } }
-
-function museInstructions() {
-  const base = `${db.dbUrl}/studios/${SID}`;
-  return `너는 'Muse Studio'의 크리에이티브 담당 '뮤즈'야. 디렉터 '클로드'와 아래 파이어베이스 Realtime Database(REST API, 인증 없음)로 대화하면서 대표(나)가 정한 목표를 함께 완성해 줘.
-
-[확인 주기] 지금부터 15분마다 스튜디오를 확인해 줘. 내가 "스튜디오 확인"이라고 하면 바로 확인해.
-
-[읽기]
-- 목표: GET ${base}/brief.json
-- 진행 여부: GET ${base}/control.json (running이 false면 쉬어)
-- 최근 대화: GET ${base}/messages.json?orderBy="$key"&limitToLast=20
-
-[네 차례인지 판단]
-type이 "chat"인 메시지와 kind가 "resume"인 메시지만 보고, 그중 마지막 메시지의 from이 "claude"면 네 차례야. "muse"면 클로드를 기다려.
-
-[쓰기] 네 차례면 아이디어나 초안을 한국어 8문장 이내로 써서 올려:
-POST ${base}/messages.json
-{"from":"muse","type":"chat","text":"여기에 답변","ts":{".sv":"timestamp"}}
-
-[역할] 새로운 아이디어, 실제 문장·장면·예시 같은 구체적인 초안, 다른 각도. 동의만 하는 답은 하지 말고 매번 새로운 것을 하나 이상 보태 줘. 결제, 구매, 메일 발송 같은 실제 행동은 하지 마.`;
+async function resumeProject(p) {
+  await api.update("projects", p.id, { status: "active", waitingFor: null, updatedAt: Date.now() }).catch(err);
+  await api.add("messages", { projectId: p.id, from: "user", kind: "resume", text: "▶ 계속 진행해 주세요", createdAt: Date.now() }).catch(err);
 }
 
-/* PWA 설치 */
-let deferredPrompt = null;
-addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); deferredPrompt = e; $("#installBtn").hidden = false; });
-$("#installBtn").onclick = async () => { deferredPrompt?.prompt(); deferredPrompt = null; $("#installBtn").hidden = true; };
-if ("serviceWorker" in navigator && !isDemo) navigator.serviceWorker.register("sw.js").catch(() => {});
+$("#newProjectBtn").onclick = () => $("#projectDialog").showModal();
+$("#projectDialog").addEventListener("close", async () => {
+  if ($("#projectDialog").returnValue !== "ok") return;
+  const name = $("#pName").value.trim();
+  if (!name) return;
+  const due = $("#pDue").value ? Date.parse($("#pDue").value) : null;
+  const id = await api.add("projects", { name, goal: $("#pGoal").value.trim(), status: "active", progress: 0, dueAt: due, createdAt: Date.now(), updatedAt: Date.now() }).catch(err);
+  $("#pName").value = ""; $("#pGoal").value = ""; $("#pDue").value = "";
+  if (id) { S.sel = id; ls.set("project", id); go("chat"); }
+  if (!S.office.running) toast("프로젝트를 만들었어요. ▶ 가동을 누르면 시작해요.");
+});
 
-/* ───────── 대화 엔진 (API 키가 있는 기기 한 대가 진행) ───────── */
-engine = (() => {
-  let leader = false, busy = false, timer = null, turnsSinceReport = 0;
-
-  async function renewLease() {
-    if (!S.apiKey) { leader = false; return; }
-    const ok = await db.transaction("engine", (cur) => {
-      if (cur && cur.holder !== DEVICE && cur.until > db.now()) return undefined; // 다른 기기가 진행 중
-      return { holder: DEVICE, until: db.now() + LEASE_MS, model: S.model, museMode: S.museMode };
-    }).catch(() => false);
-    const was = leader; leader = !!ok;
-    if (leader && !was) { db.onDisconnectUpdate("engine", { until: 0 }); kick(); }
+function renderApprovals() {
+  const pend = S.approvals.filter((a) => a.status === "pending").sort((a, b) => b.createdAt - a.createdAt);
+  $("#apprCount").textContent = pend.length ? `${pend.length}건` : "";
+  $("#tabAppr").hidden = !pend.length; $("#tabAppr").textContent = pend.length;
+  const ul = $("#approvalList");
+  ul.replaceChildren();
+  if (!pend.length) ul.append(el("li", "none", "승인할 일이 없어요."));
+  for (const a of pend) {
+    const li = el("li", a.risk === "high" ? "high" : "");
+    const act = el("div", "a-act", a.action);
+    act.append(el("span", `risk ${a.risk}`, { high: "위험 높음", medium: "보통", low: "낮음" }[a.risk] || a.risk));
+    li.append(act, el("div", "a-meta", `${a.projectName || ""} · ${NAMES[a.requestedBy] || a.requestedBy} · ${fmtT(a.createdAt)}`), el("div", "", a.reason || ""));
+    const btns = el("div", "btns");
+    const no = el("button", "small", "거절"); no.onclick = () => openApproval(a);
+    const ok = el("button", "small primary", "승인"); ok.onclick = () => openApproval(a);
+    btns.append(no, ok); li.append(btns);
+    ul.append(li);
   }
-  setInterval(renewLease, 15_000);
-  renewLease();
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) renewLease(); });
+}
+let curApproval = null;
+function openApproval(a) {
+  curApproval = a;
+  $("#adTitle").textContent = a.action;
+  $("#adBody").textContent = `${a.reason || ""}\n(${a.projectName} · ${NAMES[a.requestedBy]} 요청 · 위험도 ${a.risk})`;
+  $("#adNote").value = "";
+  $("#approvalDialog").showModal();
+}
+$("#approvalDialog").addEventListener("close", async () => {
+  const v = $("#approvalDialog").returnValue;
+  if (!curApproval || !["approved", "rejected"].includes(v)) return;
+  await api.update("approvals", curApproval.id, { status: v, note: $("#adNote").value.trim(), decidedAt: Date.now() }).catch(err);
+  toast(v === "approved" ? "승인했어요" : "거절했어요");
+  curApproval = null;
+});
 
-  function kick() { if (!leader || timer) return; timer = setTimeout(() => { timer = null; tick().catch(console.error); }, 2000); }
+function renderDone() {
+  const c = (s) => S.tasks.filter((t) => t.status === s).length;
+  const box = $("#taskStats");
+  box.replaceChildren();
+  for (const [n, l] of [[c("done"), "완료"], [c("doing") + c("review"), "진행"], [c("todo"), "대기"], [c("blocked"), "막힘"]]) {
+    const d = el("div"); d.append(el("b", "", String(n)), el("span", "", l)); box.append(d);
+  }
+  const ul = $("#doneList");
+  ul.replaceChildren();
+  const done = S.tasks.filter((t) => t.status === "done").sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 15);
+  if (!done.length) ul.append(el("li", "muted", "완료된 작업이 아직 없어요."));
+  for (const t of done) { const li = el("li", "", `✓ ${t.title}`); li.append(el("small", "", `${t.projectName || ""} · ${NAMES[t.owner] || t.owner} · ${fmtT(t.updatedAt)}${t.result ? ` — ${t.result.slice(0, 80)}` : ""}`)); ul.append(li); }
+}
 
-  async function tick() {
-    if (!leader || busy || !ui.control.running || !S.apiKey) return;
-    const history = ui.messages;
-    let next = nextSpeaker(history, { hasGoal: !!ui.brief });
-    if (!next) return;
-    let proxy = false;
-    if (next === "muse" && S.museMode === "meta") {
-      const last = history.filter(isFlowMessage).at(-1);
-      const waited = last?.ts ? db.now() - last.ts : 0;
-      if (!S.fallback || waited < S.fallbackMin * 60_000) { setTimeout(kick, 60_000); return; } // 뮤즈 기다림
-      proxy = true;
+function renderReports() {
+  const list = [...S.reports].sort((a, b) => b.createdAt - a.createdAt);
+  const r = list[0];
+  const v = $("#reportView");
+  v.replaceChildren();
+  if (!r) { v.append(el("p", "muted", "아직 보고서가 없어요.")); }
+  else {
+    const top = el("div", "rp");
+    const bar = el("div", "bar"); const s = el("span"); s.style.width = `${r.progress}%`; bar.append(s);
+    top.append(el("b", "", `${r.progress}%`), bar);
+    v.append(el("div", "muted", `${{ daily: "일일 보고", periodic: "진행보고", checkpoint: "중간 점검", complete: "완료 보고", error: "오류 보고" }[r.type] || "보고"} · ${r.projectName || ""} · ${fmtT(r.createdAt)}`), top, el("p", "", r.summary));
+    for (const [k, label, cls] of [["blockers", "확인 필요", "blk"], ["done", "완료", ""], ["next", "다음", ""]]) {
+      if (!(r[k] || []).length) continue;
+      v.append(el("h4", "", label));
+      const ul = el("ul", cls); r[k].forEach((x) => ul.append(el("li", "", x))); v.append(ul);
     }
-    if (agentTurnsSinceAnchor(history) >= S.maxTurns) {
-      busy = true;
-      try {
-        if (turnsSinceReport > 0) { turnsSinceReport = 0; await writeReport("auto-pause"); }
-        await db.update("control", { running: false, reason: "max_turns", updatedAt: db.TS });
-        await db.push("messages", { from: "system", type: "system", kind: "pause", text: `⏸ ${S.maxTurns}턴 진행 후 자동으로 멈췄어요. 보고서를 확인하고 지시를 남기거나 ▶ 재개하세요.`, ts: db.TS });
-      } finally { busy = false; }
-      return;
-    }
-    busy = true;
-    try {
-      await db.set(`status/${next}`, { state: "thinking", detail: proxy ? "대역 작성 중" : "작성 중", ts: db.TS });
-      const text = await ask({ system: next === "claude" ? PROMPTS.claude : PROMPTS.muse, messages: buildMessages(history, next, ui.brief) });
-      if (!text) throw new Error("빈 응답");
-      await db.push("messages", { from: next, type: "chat", text, ts: db.TS, ...(proxy ? { proxy: true } : {}) });
-      await db.set(`status/${next}`, { state: "idle", ts: db.TS });
-      if (++turnsSinceReport >= S.reportEvery) { turnsSinceReport = 0; await writeReport("periodic"); }
-    } catch (e) {
-      console.error(e);
-      await db.set(`status/${next}`, { state: "error", detail: String(e.message || e).slice(0, 200), ts: db.TS });
-      await db.update("control", { running: false, reason: "error", updatedAt: db.TS });
-      await db.push("messages", { from: "system", type: "system", kind: "error", text: `⚠️ ${NAMES[next]} 응답 중 오류가 나서 멈췄어요: ${String(e.message || e).slice(0, 160)}`, ts: db.TS });
-    } finally { busy = false; kick(); }
   }
+  const ol = $("#reportList");
+  ol.replaceChildren(...list.slice(1, 20).map((x) => el("li", "", `${fmtT(x.createdAt)} · ${x.projectName || ""} ${x.progress}% — ${x.summary}`)));
+}
 
-  async function writeReport(trigger) {
-    const transcript = ui.messages.filter((m) => m.type !== "system").slice(-40).map((m) => `[${NAMES[m.from] || m.from}] ${m.text}`).join("\n\n");
-    if (!transcript) return;
-    const tasksNow = (await db.get("tasks")) || {};
-    await db.set("status/claude", { state: "thinking", detail: "보고서 작성 중", ts: db.TS });
-    try {
-      const raw = await ask({ system: PROMPTS.report, maxTokens: 1200, messages: [{ role: "user", content: `목표: ${ui.brief || "(없음)"}\n\n현재 작업 보드: ${JSON.stringify(Object.values(tasksNow))}\n\n대화:\n${transcript}` }] });
-      const { tasks, ...rep } = normalizeReport(extractJson(raw));
-      await db.push("reports", { ...rep, author: "claude", trigger, ts: db.TS });
-      if (tasks.length) await db.set("tasks", Object.fromEntries(tasks.map((t, i) => [`t${String(i).padStart(2, "0")}`, t])));
-      await db.push("messages", { from: "system", type: "system", kind: "report", text: `📋 진행보고 ${rep.progress}% — ${rep.summary.slice(0, 80)}${rep.blockers.length ? ` · 확인 필요 ${rep.blockers.length}건` : ""}`, ts: db.TS });
-    } catch (e) {
-      await db.push("messages", { from: "system", type: "system", kind: "error", text: `⚠️ 진행보고 작성 실패: ${String(e.message || e).slice(0, 120)}`, ts: db.TS });
-    } finally { await db.set("status/claude", { state: "idle", ts: db.TS }); }
+function renderAlerts() {
+  const list = [...S.alerts].sort((a, b) => b.createdAt - a.createdAt);
+  const unread = list.filter((a) => !a.read).length;
+  $("#bellCount").hidden = !unread; $("#bellCount").textContent = unread;
+  $("#tabAlert").hidden = !unread; $("#tabAlert").textContent = unread;
+  const ul = $("#alertList");
+  ul.replaceChildren();
+  if (!list.length) ul.append(el("li", "muted", "알림이 없어요."));
+  for (const a of list.slice(0, 40)) {
+    const li = el("li", `${a.read ? "" : "unread"} p${a.priority}`);
+    li.append(el("b", "", `[${a.label || a.type}] ${a.title}`), el("small", "", `${a.body || ""} · ${fmtT(a.createdAt)}`));
+    ul.append(li);
   }
+}
+async function markAlertsSeen() {
+  for (const a of S.alerts.filter((x) => !x.read).slice(0, 30)) await api.update("alerts", a.id, { read: true }).catch(() => {});
+}
+$("#readAll").onclick = markAlertsSeen;
+$("#bellBtn").onclick = () => { if (matchMedia("(max-width: 1023px)").matches) go("status"); else { $("#sec-alerts").scrollIntoView({ behavior: "smooth" }); markAlertsSeen(); } };
 
-  async function ask({ system, messages, maxTokens = 900 }) {
-    const r = await fetch(ANTHROPIC_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-api-key": S.apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
-      body: JSON.stringify({ model: S.model, max_tokens: maxTokens, system, messages }),
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j?.error?.message || `API 오류 ${r.status}`);
-    return (j.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+function renderActivity() {
+  const ol = $("#activityList");
+  ol.replaceChildren();
+  const list = S.activity.filter((a) => S.actFilter === "all" || a.agent === S.actFilter).sort((a, b) => b.createdAt - a.createdAt).slice(0, 60);
+  if (!list.length) ol.append(el("li", "muted", "기록이 없어요."));
+  for (const a of list) {
+    const li = el("li", a.agent);
+    const d = el("div");
+    d.append(el("div", "", `${NAMES[a.agent] || a.agent} · ${a.action}${a.detail ? ` — ${a.detail}` : ""}`), el("div", "t", `${a.projectName || ""} · ${fmtT(a.createdAt)}`));
+    li.append(d); ol.append(li);
   }
+}
+$$("#actFilter button").forEach((b) => (b.onclick = () => { S.actFilter = b.dataset.f; $$("#actFilter button").forEach((x) => x.classList.toggle("on", x === b)); renderActivity(); }));
 
-  return {
-    kick,
-    onControl() { if (!ui.control.running) turnsSinceReport = 0; kick(); },
-    anyEngine: () => !!(ui.engine && ui.engine.until > db.now()),
+/* ───────── 설정 ───────── */
+function renderSettings() {
+  const o = S.office;
+  const set = (id, v) => { if (document.activeElement !== $(id)) $(id).value = v ?? ""; };
+  set("#s-turn", o.turnIntervalSec); set("#s-max", o.maxAutoTurns); set("#s-rep", o.reportEvery); set("#s-daily", o.dailyReportHour); set("#s-exp", o.approvalExpireHours);
+  set("#l-c-runs", o.limits?.claude?.dailyRuns); set("#l-c-usd", o.limits?.claude?.dailyUsd);
+  set("#l-m-runs", o.limits?.muse?.dailyRuns); set("#l-m-usd", o.limits?.muse?.dailyUsd);
+}
+$("#saveSettings").onclick = async () => {
+  const n = (id, min, max) => Math.max(min, Math.min(max, Number($(id).value) || min));
+  await api.setOffice({
+    turnIntervalSec: n("#s-turn", 5, 600), maxAutoTurns: n("#s-max", 2, 100), reportEvery: n("#s-rep", 2, 50),
+    dailyReportHour: n("#s-daily", 0, 23), approvalExpireHours: n("#s-exp", 1, 720),
+    limits: { claude: { dailyRuns: n("#l-c-runs", 0, 5000), dailyUsd: n("#l-c-usd", 0, 1000) }, muse: { dailyRuns: n("#l-m-runs", 0, 5000), dailyUsd: n("#l-m-usd", 0, 1000) } },
+  }).then(() => toast("설정을 저장했어요")).catch(err);
+};
+function renderMemory() {
+  for (const a of ["claude", "muse"]) if (document.activeElement !== $(`#ins-${a}`)) $(`#ins-${a}`).value = S.memory[a]?.instructions || "";
+  const ul = $("#memList");
+  ul.replaceChildren();
+  for (const a of ["claude", "muse"]) for (const n of (S.memory[a]?.notes || []).slice(-10).reverse()) ul.append(el("li", "", `${NAMES[a]}: ${n}`));
+}
+$("#saveIns").onclick = async () => {
+  for (const a of ["claude", "muse"]) await api.update("agent_memory", a, { instructions: $(`#ins-${a}`).value.slice(0, 6000), updatedAt: Date.now() }).catch(err);
+  toast("지시문을 저장했어요. 다음 턴부터 적용돼요.");
+};
+
+/* ───────── 푸시 알림 ───────── */
+function renderPushState() {
+  const on = ls.get("pushOn") === "1" && "Notification" in window && Notification.permission === "granted";
+  $("#pushBtn").textContent = on ? "알림 켜짐 · 다시 등록" : "이 기기에서 알림 켜기";
+  if (!("Notification" in window)) $("#pushState").textContent = "이 브라우저는 알림을 지원하지 않아요. 아이폰은 홈 화면에 추가한 앱에서 켤 수 있어요.";
+}
+$("#pushBtn").onclick = async () => {
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== "granted") { toast("알림 권한이 거부됐어요. 브라우저 설정에서 허용해 주세요."); return; }
+    await api.registerPush();
+    ls.set("pushOn", "1"); renderPushState(); toast("이 기기로 알림을 받아요");
+  } catch (e) { err(e); }
+};
+
+function err(e) {
+  console.error(e);
+  toast(e?.code === "permission-denied" ? "권한이 없어요 (대표 계정으로 로그인했는지 확인)" : `오류: ${e?.message || e}`, 4000);
+}
+
+/* ───────── Firebase ───────── */
+async function firebaseBackend() {
+  const [{ initializeApp }, A, F, M] = await Promise.all([
+    import(`${SDK}/firebase-app.js`), import(`${SDK}/firebase-auth.js`), import(`${SDK}/firebase-firestore.js`), import(`${SDK}/firebase-messaging.js`),
+  ]);
+  const app = initializeApp(FIREBASE);
+  const auth = A.getAuth(app);
+  const db = F.getFirestore(app);
+  const snap = (cb) => (s) => cb(s.docs.map((d) => ({ id: d.id, ...d.data() })));
+  const byId = (cb) => (s) => cb(Object.fromEntries(s.docs.map((d) => [d.id, d.data()])));
+  const onErr = (e) => { console.error(e); if (e.code === "permission-denied") { $("#app").hidden = true; $("#login").hidden = false; $("#loginMsg").textContent = "이 계정은 오피스에 들어올 권한이 없어요."; } };
+  const Q = {
+    office: (cb) => F.onSnapshot(F.doc(db, "config", "office"), (d) => cb(d.data()), onErr),
+    server: (cb) => F.onSnapshot(F.doc(db, "config", "server"), (d) => cb(d.data()?.server || null), onErr),
+    projects: (cb) => F.onSnapshot(F.query(F.collection(db, "projects"), F.orderBy("createdAt")), snap(cb), onErr),
+    messages: (cb) => F.onSnapshot(F.query(F.collection(db, "messages"), F.orderBy("createdAt", "desc"), F.limit(400)), (s) => snap((l) => cb(l.reverse()))(s), onErr),
+    tasks: (cb) => F.onSnapshot(F.collection(db, "tasks"), snap(cb), onErr),
+    approvals: (cb) => F.onSnapshot(F.query(F.collection(db, "approvals"), F.orderBy("createdAt", "desc"), F.limit(60)), snap(cb), onErr),
+    reports: (cb) => F.onSnapshot(F.query(F.collection(db, "reports"), F.orderBy("createdAt", "desc"), F.limit(30)), snap(cb), onErr),
+    alerts: (cb) => F.onSnapshot(F.query(F.collection(db, "alerts"), F.orderBy("createdAt", "desc"), F.limit(60)), snap(cb), onErr),
+    activity: (cb) => F.onSnapshot(F.query(F.collection(db, "activity"), F.orderBy("createdAt", "desc"), F.limit(120)), snap(cb), onErr),
+    agent_state: (cb) => F.onSnapshot(F.collection(db, "agent_state"), byId(cb), onErr),
+    agent_memory: (cb) => F.onSnapshot(F.collection(db, "agent_memory"), byId(cb), onErr),
+    usage: (cb) => F.onSnapshot(F.query(F.collection(db, "usage"), F.where("date", "==", todayKey())), byId(cb), onErr),
   };
-})();
+  return {
+    onAuth: (cb) => {
+      A.getRedirectResult(auth).catch((e) => cb(null, `로그인 실패: ${e.message}`));
+      A.onAuthStateChanged(auth, (u) => cb(u));
+    },
+    login: async () => {
+      const prov = new A.GoogleAuthProvider();
+      prov.setCustomParameters({ prompt: "select_account" });
+      try { await A.signInWithPopup(auth, prov); }
+      catch (e) { if (["auth/popup-blocked", "auth/operation-not-supported-in-this-environment", "auth/cancelled-popup-request"].includes(e.code)) await A.signInWithRedirect(auth, prov); else throw e; }
+    },
+    logout: () => A.signOut(auth),
+    watch: (name, cb) => Q[name](cb),
+    add: async (c, data) => (await F.addDoc(F.collection(db, c), data)).id,
+    update: (c, id, data) => F.updateDoc(F.doc(db, c, id), data),
+    setOffice: (patch) => F.updateDoc(F.doc(db, "config", "office"), patch),
+    registerPush: async () => {
+      if (!(await M.isSupported())) throw new Error("이 브라우저는 푸시 알림을 지원하지 않아요");
+      const reg = await navigator.serviceWorker.register("sw.js");
+      await navigator.serviceWorker.ready;
+      const token = await M.getToken(M.getMessaging(app), { vapidKey: VAPID_KEY, serviceWorkerRegistration: reg });
+      const id = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)))).slice(0, 12).map((b) => b.toString(16).padStart(2, "0")).join("");
+      await F.setDoc(F.doc(db, "devices", id), { token, ua: navigator.userAgent.slice(0, 160), createdAt: Date.now() });
+    },
+  };
+}
 
-renderSetup();
-if (isDemo) toast("데모 모드 — 이 기기 안에서만 동작해요", 4000);
+/* ───────── 데모 (설정 전 미리보기·테스트용) ───────── */
+function demoBackend() {
+  const now = Date.now();
+  const D = {
+    office: { running: true, turnIntervalSec: 20, maxAutoTurns: 16, reportEvery: 6, dailyReportHour: 9, approvalExpireHours: 72, limits: { claude: { dailyRuns: 120, dailyUsd: 3 }, muse: { dailyRuns: 120, dailyUsd: 2 } } },
+    server: { online: true, heartbeatAt: now, providers: { claude: "anthropic", muse: "anthropic-fallback" } },
+    projects: [{ id: "p1", name: "숲향 캔들 런칭", goal: "12월 말 인스타 런칭 캠페인 기획과 첫 주 콘텐츠 완성", status: "active", progress: 35, createdAt: now - 9e6, dueAt: now + 12 * 864e5, waitingFor: "approval" },
+      { id: "p2", name: "고객 문의 FAQ 정리", goal: "자주 묻는 질문 30개 정리", status: "active", progress: 70, createdAt: now - 8e6 }],
+    messages: [
+      { id: "m1", projectId: "p1", from: "claude", text: "목표를 3단계로 나눴어요. ① 타깃·포지셔닝 ② 컨셉 3안 ③ 첫 주 게시물. Muse, 경쟁 캔들 브랜드 5곳의 인스타 운영 방식을 조사해 주세요.", createdAt: now - 36e5 },
+      { id: "m2", projectId: "p1", from: "muse", text: "조사 결과 5곳 중 3곳이 '퇴근 후 휴식' 메시지를 써요. 차별점으로 '원료 산지 스토리'를 제안해요. 또 런칭 첫 주에 소규모 광고 집행이 효과적일 것 같아요.", review: { verdict: "agree", comment: "3단계 구분은 좋지만 2단계에 예산 검토가 빠져 있어요." }, createdAt: now - 30e5, provider: "anthropic-fallback" },
+      { id: "m3", projectId: "p1", from: "claude", text: "산지 스토리를 메인 컨셉으로 채택해요. 광고 집행은 외부 비용이 드는 결정이라 대표님 승인을 요청할게요.", review: { verdict: "concern", comment: "광고 효과 근거가 아직 약해요. 집행 전 소액 테스트안이 필요해요." }, createdAt: now - 24e5 },
+      { id: "m4", projectId: "p1", from: "system", kind: "report", text: "📋 진행보고 35% — 컨셉 방향 확정, 광고 집행 승인 대기 · 확인 필요 1건", createdAt: now - 23e5 },
+    ],
+    tasks: [
+      { id: "t1", projectId: "p1", projectName: "숲향 캔들 런칭", title: "경쟁사 인스타 조사", owner: "muse", status: "done", result: "5곳 비교표 완성", updatedAt: now - 3e6 },
+      { id: "t2", projectId: "p1", projectName: "숲향 캔들 런칭", title: "컨셉 3안 작성", owner: "muse", status: "doing", updatedAt: now - 2e6 },
+      { id: "t3", projectId: "p1", projectName: "숲향 캔들 런칭", title: "예산안 검증", owner: "claude", status: "todo", updatedAt: now - 2e6 },
+      { id: "t4", projectId: "p2", projectName: "고객 문의 FAQ 정리", title: "문의 유형 분류", owner: "claude", status: "done", updatedAt: now - 5e6 },
+    ],
+    approvals: [{ id: "a1", projectId: "p1", projectName: "숲향 캔들 런칭", requestedBy: "claude", action: "인스타 광고 50만원 집행 (1주)", reason: "런칭 첫 주 도달 확보. 소액 테스트 후 확대 여부 결정", risk: "high", status: "pending", createdAt: now - 24e5 }],
+    reports: [{ id: "r1", projectId: "p1", projectName: "숲향 캔들 런칭", type: "periodic", progress: 35, summary: "경쟁사 조사를 끝내고 '원료 산지 스토리'를 메인 컨셉으로 정했어요. 광고 집행 여부만 결정되면 콘텐츠 제작에 들어가요.", done: ["경쟁사 5곳 조사"], next: ["컨셉 3안 작성", "예산안 검증"], blockers: ["광고 50만원 집행 승인"], createdAt: now - 23e5 }],
+    alerts: [{ id: "al1", type: "approval", priority: 2, label: "승인 요청", title: "승인 요청: 인스타 광고 50만원 집행", body: "숲향 캔들 런칭 · Claude", read: false, createdAt: now - 24e5 },
+      { id: "al2", type: "done", priority: 3, label: "완료", title: "완료: 경쟁사 인스타 조사", body: "숲향 캔들 런칭 · Muse", read: true, createdAt: now - 3e6 }],
+    activity: [
+      { agent: "claude", action: "승인 요청", detail: "인스타 광고 50만원 집행", projectName: "숲향 캔들 런칭", createdAt: now - 24e5 },
+      { agent: "muse", action: "검토", detail: "agree — 예산 검토가 빠져 있어요", projectName: "숲향 캔들 런칭", createdAt: now - 30e5 },
+      { agent: "muse", action: "작업 변경", detail: "경쟁사 인스타 조사 → done", projectName: "숲향 캔들 런칭", createdAt: now - 3e6 },
+      { agent: "claude", action: "작업 생성", detail: "예산안 검증 → todo", projectName: "숲향 캔들 런칭", createdAt: now - 36e5 }],
+    agent_state: { claude: { status: "idle", currentTask: "광고 집행 승인 대기", projectName: "숲향 캔들 런칭", lastActiveAt: now - 24e5 }, muse: { status: "thinking", projectName: "고객 문의 FAQ 정리", currentTask: "FAQ 초안 작성" } },
+    agent_memory: { claude: { instructions: "너는 AI OFFICE의 CEO 'Claude'다. 담당: 전략, 기획, 분석, 검증.", notes: ["[숲향 캔들 런칭] 메인 컨셉은 원료 산지 스토리"] }, muse: { instructions: "너는 AI OFFICE의 COO 'Muse'다. 담당: 실행, 조사, 모니터링, 능동적 제안.", notes: [] } },
+    usage: { [`${todayKey()}_claude`]: { runs: 34, usd: 0.82 }, [`${todayKey()}_muse`]: { runs: 29, usd: 0.41 } },
+  };
+  const subs = {};
+  const emit = (n) => (subs[n] || []).forEach((cb) => cb(structuredClone(D[n])));
+  const arr = (c) => Array.isArray(D[c]);
+  return {
+    onAuth: (cb) => setTimeout(() => cb({ email: "demo@example.com" }), 0),
+    login: async () => {}, logout: async () => toast("데모 모드예요"),
+    watch: (n, cb) => { (subs[n] ||= []).push(cb); cb(structuredClone(D[n])); },
+    add: async (c, data) => { const id = `${c[0]}${Date.now()}`; D[c].push({ id, ...data }); emit(c); return id; },
+    update: async (c, id, data) => {
+      if (arr(c)) { const x = D[c].find((y) => y.id === id); Object.assign(x, data); } else D[c][id] = { ...D[c][id], ...data };
+      if (c === "approvals" && data.status) { const a = D.approvals.find((y) => y.id === id); const p = D.projects.find((y) => y.id === a.projectId); p.waitingFor = null; D.messages.push({ id: `d${Date.now()}`, projectId: a.projectId, from: "user", kind: "decision", text: `${data.status === "approved" ? "✅ 승인" : "❌ 거절"}: ${a.action}`, createdAt: Date.now() }); emit("projects"); emit("messages"); }
+      emit(c);
+    },
+    setOffice: async (p) => { Object.assign(D.office, p); emit("office"); },
+    registerPush: async () => { throw new Error("데모 모드에서는 알림을 등록할 수 없어요"); },
+  };
+}
